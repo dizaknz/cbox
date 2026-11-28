@@ -5,6 +5,10 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <algorithm>
 #include <io.h>
 #include <winsock2.h>
 #include <windows.h>
@@ -22,35 +26,63 @@
 namespace camera {
 
 // ── Cross-platform wake pipe helpers ─────────────────────────────
+// Mimics Linux SOCK_STREAM / O_NONBLOCK pipe semantics:
+//   - write(): queues bytes, returns count written (or -1 on error)
+//   - read():  non-blocking, returns queued bytes (0 if none, -1 on error)
+//   - close(): releases the file descriptor
 
 #ifdef _WIN32
 static int win_pipe(int sv[2]) {
-    // Windows: use socketpair-like approach with anonymous pipes via CreatePipe
+    // CreatePipe gives us a byte-mode anonymous pipe.
+    // Buffer size 0 = default (4KB on Windows).
     HANDLE rh, wh;
     if (!CreatePipe(&rh, &wh, nullptr, 0))
         return -1;
-    // Set read handle to non-inheritable and non-blocking
-    DWORD mode = PIPE_NOWAIT;
-    SetNamedPipeHandleState(wh, &mode, nullptr, nullptr);
-    sv[0] = _open_osfhandle(reinterpret_cast<intptr_t>(rh), 0);
-    sv[1] = _open_osfhandle(reinterpret_cast<intptr_t>(wh), 0);
+
+    // Mark both handles as non-inheritable so child processes don't inherit them.
+    SetHandleInformation(rh, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(wh, HANDLE_FLAG_INHERIT, 0);
+
+    sv[0] = _open_osfhandle(reinterpret_cast<intptr_t>(rh), 0); // read end
+    sv[1] = _open_osfhandle(reinterpret_cast<intptr_t>(wh), 0); // write end
     return 0;
 }
 
 static int win_write(int fd, const void *buf, size_t len) {
+    if (fd < 0 || !buf || len == 0)
+        return 0;
     HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
     if (h == INVALID_HANDLE_VALUE)
         return -1;
-    DWORD written;
-    return WriteFile(h, buf, static_cast<DWORD>(len), &written, nullptr) ? static_cast<int>(written) : -1;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, buf, static_cast<DWORD>(len), &written, nullptr);
+    // WriteFile can succeed with partial write; return what was actually written.
+    if (!ok && written == 0)
+        return -1;
+    return static_cast<int>(written);
 }
 
 static int win_read(int fd, void *buf, size_t len) {
+    if (fd < 0 || !buf || len == 0)
+        return 0;
     HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
     if (h == INVALID_HANDLE_VALUE)
         return -1;
-    DWORD read;
-    return ReadFile(h, buf, static_cast<DWORD>(len), &read, nullptr) ? static_cast<int>(read) : -1;
+
+    // Peek to see how many bytes are available in the pipe buffer.
+    // This gives us non-blocking semantics equivalent to Linux O_NONBLOCK.
+    DWORD available = 0;
+    if (!PeekNamedPipe(h, nullptr, 0, nullptr, &available, nullptr)) {
+        return -1; // Pipe broken / error
+    }
+    if (available == 0)
+        return 0; // No data ready — non-blocking, like EAGAIN
+
+    DWORD to_read = static_cast<DWORD>(std::min(static_cast<uint64_t>(len), static_cast<uint64_t>(available)));
+    DWORD read = 0;
+    if (!ReadFile(h, buf, to_read, &read, nullptr))
+        return -1; // Should not happen if Peek said data is available, but be safe
+    return static_cast<int>(read);
 }
 
 static void win_close(int fd) {
@@ -284,18 +316,37 @@ void Reactor::run() {
 // ── Common: timer dispatch & task draining ───────────────────────
 
 void Reactor::dispatchTimers(uint64_t now_ns) {
+    // Collect callbacks first to avoid iterator invalidation if a callback
+    // adds/removes timers (e.g., retry logic calling addTimer during dispatch)
+    constexpr size_t reserve_hint = 32;
+    if (timers_.size() > callbacks_.size()) {
+        callbacks_.reserve(std::max(callbacks_.size() + reserve_hint, timers_.size()));
+    }
+    callbacks_.clear();
+
     for (auto it = timers_.begin(); it != timers_.end();) {
         if (it->due_ns > 0 && now_ns >= it->due_ns) {
-            it->callback();
-            if (it->interval_ms == 0) {
-                it = timers_.erase(it);
+            // Copy callback for recurring timers, move for one-shot
+            if (it->callback) {
+                if (it->interval_ms == 0) {
+                    callbacks_.push_back(std::move(it->callback));
+                    it = timers_.erase(it);
+                } else {
+                    callbacks_.push_back(it->callback); // copy for recurring
+                    ++it;
+                }
             } else {
-                it->due_ns = now_ns + it->interval_ms * 1000000ULL;
-                ++it;
+                // Empty callback on recurring timer — remove it
+                it = timers_.erase(it);
             }
         } else {
             ++it;
         }
+    }
+
+    // Fire collected callbacks outside the iteration
+    for (auto &cb : callbacks_) {
+        cb();
     }
 }
 

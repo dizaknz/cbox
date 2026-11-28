@@ -62,7 +62,7 @@ Result Sensord::init(const SensordConfig &config) {
     }
 
     // Register bus message handler (for acks from eventd)
-    bus_.onPayload(Payload_EventRaised, [this](const Envelope *env, const uint8_t *data) {
+    bus_.onPayload(Payload_EventRaised, [](const Envelope *env, const uint8_t *data) {
         (void)env;
         (void)data;
         // We could process acks here if needed
@@ -79,6 +79,7 @@ void Sensord::start() {
 
     running_ = true;
     connected_ = false;
+    connect_retries_ = 0;
     last_trigger_mono_ns_ = 0;
     triggers_sent_ = 0;
     triggers_suppressed_ = 0;
@@ -218,8 +219,17 @@ Result Sensord::sendTrigger() {
 Result Sensord::connectToEventd() {
     auto result = bus_.connect(config_.eventd_path);
     if (!result.is_ok()) {
-        std::cerr << "sensord: failed to connect to eventd at " << config_.eventd_path
-                  << ": " << result.error().what() << "\n";
+        connect_retries_++;
+        if (connect_retries_ > kMaxConnectRetries) {
+            std::cerr << "sensord: giving up after " << kMaxConnectRetries
+                      << " failed connection attempts to " << config_.eventd_path << "\n";
+            running_ = false;
+            reactor_.stop();
+            return result;
+        }
+
+        std::cerr << "sensord: retry " << connect_retries_ << "/" << kMaxConnectRetries
+                  << " connecting to eventd at " << config_.eventd_path << "\n";
 
         // Retry after 2 seconds
         reactor_.addTimer(2000, [this]() {

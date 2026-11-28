@@ -108,6 +108,7 @@ class Reactor {
     // Storage
     std::vector<FdEntry> fds_;
     std::vector<TimerEntry> timers_;
+    std::vector<std::function<void()>> callbacks_; // collected during dispatch to avoid iterator invalidation
     TimerId next_timer_id_ = 1;
 
     // Task queue (protected by mutex for thread-safe post())

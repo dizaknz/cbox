@@ -75,6 +75,10 @@ class Sensord {
     bool running_ = false;
     bool connected_ = false;
 
+    // Connection retry state
+    static constexpr int kMaxConnectRetries = 5;
+    int connect_retries_ = 0;
+
     // Statistics
     uint32_t triggers_sent_ = 0;
     uint32_t triggers_suppressed_ = 0;
