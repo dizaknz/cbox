@@ -75,7 +75,7 @@ template <typename T> void serialize_to_json(const T &obj) {
 struct OrderPacket {
     uint32_t order_id;
     double price;
-    const char *ticker;
+    const char *ticket;
     uint32_t quantity;
 };
 
